@@ -1314,7 +1314,7 @@ spec:
                   x-kubernetes-map-type: atomic
                 type: array
               version:
-                default: v0.1.0
+                default: 1.0.2
                 description: |-
                   Version is the Cerebro version to use
                   It correspond to the image tag of ghcr.io/disaster37/cerebro

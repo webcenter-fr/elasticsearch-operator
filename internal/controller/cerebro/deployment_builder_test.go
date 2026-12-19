@@ -3,6 +3,7 @@ package cerebro
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/test"
@@ -185,6 +186,7 @@ func TestBuildDeployment_ConfigMapChangeDoesNotChangePodTemplate(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.NotContains(t, dpl1[0].Spec.Template.Annotations, "cerebro.k8s.webcenter.fr/configmap-test-config-cb")
+			assert.Contains(t, dpl1[0].Spec.Template.Annotations, restartRequiredAnnotationKey)
 			assert.Equal(t, dpl1[0].Spec.Template, dpl2[0].Spec.Template)
 
 			external := &corev1.ConfigMap{
@@ -196,6 +198,76 @@ func TestBuildDeployment_ConfigMapChangeDoesNotChangePodTemplate(t *testing.T) {
 			assert.Contains(t, dpl3[0].Spec.Template.Annotations, "cerebro.k8s.webcenter.fr/configmap-ext-env-cm")
 		})
 	}
+}
+
+func TestBuildDeployment_RestartRequiredChangeRollsPodTemplate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		strategy cerebrocrd.ConfigUpdateStrategy
+	}{
+		{"unset", ""},
+		{"hot reload", cerebrocrd.ConfigUpdateStrategyHotReload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newCerebroForStrategy(tc.strategy)
+			cms1 := generatedConfigMaps(t, o)
+
+			// A hot-reloadable edit (hosts) must not change the scoped hash.
+			cmsHosts := generatedConfigMaps(t, o)
+			cmsHosts[0] = cmsHosts[0].DeepCopy()
+			cmsHosts[0].Data["application.yaml"] += "\n# hosts edit\n"
+
+			// A restart-required edit (basePath) must change the scoped hash.
+			cmsBasePath := generatedConfigMaps(t, o)
+			cmsBasePath[0] = cmsBasePath[0].DeepCopy()
+			cmsBasePath[0].Data["application.yaml"] = strings.Replace(cmsBasePath[0].Data["application.yaml"], "basePath: /", "basePath: /cerebro", 1)
+
+			dpl1, err := buildDeployments(o, nil, cms1, false)
+			require.NoError(t, err)
+			dplHosts, err := buildDeployments(o, nil, cmsHosts, false)
+			require.NoError(t, err)
+			dplBasePath, err := buildDeployments(o, nil, cmsBasePath, false)
+			require.NoError(t, err)
+
+			sum1 := dpl1[0].Spec.Template.Annotations[restartRequiredAnnotationKey]
+			require.NotEmpty(t, sum1)
+			assert.Equal(t, sum1, dplHosts[0].Spec.Template.Annotations[restartRequiredAnnotationKey], "hot-reloadable edit must not change the scoped hash")
+			assert.NotEqual(t, sum1, dplBasePath[0].Spec.Template.Annotations[restartRequiredAnnotationKey], "restart-required edit must change the scoped hash")
+			assert.Equal(t, dpl1[0].Spec.Template, dplHosts[0].Spec.Template)
+			assert.NotEqual(t, dpl1[0].Spec.Template, dplBasePath[0].Spec.Template)
+		})
+	}
+}
+
+func TestBuildDeployment_MissingApplicationYamlKeyFails(t *testing.T) {
+	o := newCerebroForStrategy(cerebrocrd.ConfigUpdateStrategyHotReload)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: GetConfigMapName(o)},
+		Data:       map[string]string{"other.yaml": "foo: bar"},
+	}
+	_, err := buildDeployments(o, nil, []*corev1.ConfigMap{cm}, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "application.yaml")
+}
+
+func TestBuildDeployment_RestartOnConfigChangeEnvIsOperatorOwned(t *testing.T) {
+	o := newCerebroForStrategy(cerebrocrd.ConfigUpdateStrategyHotReload)
+	o.Spec.Deployment.Env = []corev1.EnvVar{
+		{Name: "CEREBRO_RESTART_ON_CONFIG_CHANGE", Value: "true"},
+		{Name: "env1", Value: "value1"},
+	}
+
+	dpls, err := buildDeployments(o, nil, generatedConfigMaps(t, o), false)
+	require.NoError(t, err)
+
+	var found []corev1.EnvVar
+	for _, e := range dpls[0].Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "CEREBRO_RESTART_ON_CONFIG_CHANGE" {
+			found = append(found, e)
+		}
+	}
+	require.Len(t, found, 1, "the operator must own CEREBRO_RESTART_ON_CONFIG_CHANGE exclusively")
+	assert.Equal(t, "false", found[0].Value)
 }
 
 func TestBuildDeployment_RestartStrategyIncludesConfigMapChecksum(t *testing.T) {
@@ -212,6 +284,7 @@ func TestBuildDeployment_RestartStrategyIncludesConfigMapChecksum(t *testing.T) 
 
 	assert.Contains(t, dpl1[0].Spec.Template.Annotations, "cerebro.k8s.webcenter.fr/configmap-test-config-cb")
 	assert.Contains(t, dpl2[0].Spec.Template.Annotations, "cerebro.k8s.webcenter.fr/configmap-test-config-cb")
+	assert.NotContains(t, dpl1[0].Spec.Template.Annotations, restartRequiredAnnotationKey)
 	assert.NotEqual(t, dpl1[0].Spec.Template, dpl2[0].Spec.Template)
 }
 
@@ -339,4 +412,8 @@ func TestCerebroCRDSchemaConfigUpdateStrategy(t *testing.T) {
 
 	assert.Equal(t, "HotReload", prop["default"])
 	assert.ElementsMatch(t, []any{"Restart", "HotReload"}, prop["enum"])
+
+	// The default image version must be a full hot-reload capable tag.
+	specProps := version["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)
+	assert.Equal(t, defaultVersion, specProps["version"].(map[string]any)["default"])
 }

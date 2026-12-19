@@ -29,6 +29,8 @@ spec:
         - --config
         - /opt/cerebro/conf/application.yaml
         env:
+        - name: CEREBRO_RESTART_ON_CONFIG_CHANGE
+          value: "false"
         - name: NODE_NAME
           valueFrom:
             fieldRef:
@@ -54,7 +56,7 @@ spec:
             secretKeyRef:
               key: session-key
               name: test-application-cb
-        image: ghcr.io/disaster37/cerebro:v0.1.0
+        image: ghcr.io/disaster37/cerebro:1.0.2
         livenessProbe:
           failureThreshold: 3
           httpGet:

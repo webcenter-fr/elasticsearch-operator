@@ -28,4 +28,4 @@ spec:
       host: cerebro.cluster.local
       secretRef:
         name: cerebro-tls
-  version: v0.1.0
+  version: 1.0.2

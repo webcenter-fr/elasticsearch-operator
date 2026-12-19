@@ -41,7 +41,7 @@ type CerebroSpec struct {
 	// It correspond to the image tag of ghcr.io/disaster37/cerebro
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	// +optional
-	// +kubebuilder:default=v0.1.0
+	// +kubebuilder:default="1.0.2"
 	Version string `json:"version,omitempty"`
 
 	// Endpoint permit to set endpoints to access on Cerebro from external kubernetes

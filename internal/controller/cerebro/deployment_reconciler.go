@@ -9,14 +9,12 @@ import (
 	"emperror.dev/errors"
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/apis/shared"
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/controller/multiphase"
-	"github.com/disaster37/operator-sdk-extra/v3/pkg/helper"
 	"github.com/sirupsen/logrus"
 	cerebrocrd "github.com/webcenter-fr/elasticsearch-operator/api/cerebro/v1"
 	"github.com/webcenter-fr/elasticsearch-operator/internal/controller/common"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,7 +50,6 @@ func (r *deploymentReconciler) Read(ctx context.Context, o *cerebrocrd.Cerebro, 
 	read = multiphase.NewMultiPhaseRead[*appv1.Deployment]()
 	var s *corev1.Secret
 	var cm *corev1.ConfigMap
-	cmList := &corev1.ConfigMapList{}
 	configMapsChecksum := make([]*corev1.ConfigMap, 0)
 	secretsChecksum := make([]*corev1.Secret, 0)
 
@@ -80,19 +77,19 @@ func (r *deploymentReconciler) Read(ctx context.Context, o *cerebrocrd.Cerebro, 
 	}
 	secretsChecksum = append(secretsChecksum, s)
 
-	// Read generated configMaps for checksum only when the Restart strategy is
-	// explicit. Under HotReload (default) the generated ConfigMap is mounted via
-	// a projected volume and must not roll the pod.
-	if shouldRolloutOnGeneratedConfigChange(o) {
-		labelSelectors, err := labels.Parse(fmt.Sprintf("cluster=%s,%s=true", o.Name, cerebrocrd.CerebroAnnotationKey))
-		if err != nil {
-			return read, res, errors.Wrap(err, "Error when generate label selector")
+	// Read the generated ConfigMap in both strategies: under Restart its full
+	// content checksum rolls the pod on any change; under HotReload (default) only
+	// the scoped restart-required hash is computed from it (see buildDeployments),
+	// so hot-reloadable edits do not roll the pod.
+	cm = &corev1.ConfigMap{}
+	if err = r.Client().Get(ctx, types.NamespacedName{Namespace: o.Namespace, Name: GetConfigMapName(o)}, cm); err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return read, res, errors.Wrapf(err, "Error when read configMap %s", GetConfigMapName(o))
 		}
-		if err = r.Client().List(ctx, cmList, &client.ListOptions{Namespace: o.Namespace, LabelSelector: labelSelectors}); err != nil {
-			return read, res, errors.Wrapf(err, "Error when read configMap")
-		}
-		configMapsChecksum = append(configMapsChecksum, helper.ToSlicePtr(cmList.Items)...)
+		logger.Warnf("ConfigMap %s not yet exist, try again later", GetConfigMapName(o))
+		return read, reconcile.Result{RequeueAfter: 30 * time.Second}, nil
 	}
+	configMapsChecksum = append(configMapsChecksum, cm)
 
 	// Read extra Env to generate checksum if secret or configmap
 	for _, env := range o.Spec.Deployment.Env {

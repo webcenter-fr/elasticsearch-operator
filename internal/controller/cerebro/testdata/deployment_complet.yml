@@ -19,6 +19,7 @@ spec:
     metadata:
       annotations:
         cerebro.k8s.webcenter.fr: "true"
+        cerebro.k8s.webcenter.fr/restart-required-sha256: 5eb8e674f2621952c74891b96c64e364a6473a4ff371b56752f4f79f440d4349
         cerebro.k8s.webcenter.fr/secret-keystore: e0254a8990817d8a00deb6123c4a2a7ea7ae48428a65d9514257b3baedc1fb6e
       labels:
         cerebro.k8s.webcenter.fr: "true"
@@ -30,6 +31,8 @@ spec:
         - --config
         - /opt/cerebro/conf/application.yaml
         env:
+        - name: CEREBRO_RESTART_ON_CONFIG_CHANGE
+          value: "false"
         - name: env1
           value: value1
         - name: NODE_NAME

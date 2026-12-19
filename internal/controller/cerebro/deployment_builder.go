@@ -35,12 +35,26 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 	checksumAnnotations := map[string]string{}
 
 	// Generated <name>-config-cb ConfigMap is mounted via a projected volume.
-	// Under HotReload (default), omit its pod-template checksum so Host/config
-	// updates do not restart the pod. External ConfigMaps consumed via env/envFrom
-	// and all Secrets are env-injected and always retain checksums in both modes.
+	// Under Restart, its full content checksum rolls the pod on any config change.
+	// Under HotReload (default), only a scoped hash over the restart-required
+	// fields (basePath, data.path, auth.type) is set as pod-template annotation:
+	// the pod rolls exactly when one of these changes, while hot-reloadable edits
+	// (hosts, es.gzip, rest.history.size, auth.settings) propagate through the
+	// projected volume and the in-process config watcher without a rollout.
+	// External ConfigMaps consumed via env/envFrom and all Secrets are
+	// env-injected and always retain full checksums in both modes.
 	generatedCMName := GetConfigMapName(cerebro)
 	for _, cm := range configMapsChecksum {
 		if cm.Name == generatedCMName && !shouldRolloutOnGeneratedConfigChange(cerebro) {
+			raw, ok := cm.Data["application.yaml"]
+			if !ok {
+				return nil, errors.Errorf("configMap %s has no application.yaml key", cm.Name)
+			}
+			sum, err := restartRequiredChecksum(raw)
+			if err != nil {
+				return nil, err
+			}
+			checksumAnnotations[restartRequiredAnnotationKey] = sum
 			continue
 		}
 		sum, err := computeChecksum(cm.Name, cm.Data)
@@ -127,6 +141,20 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 				},
 			},
 		}, k8sbuilder.Merge)
+
+	// Disable the in-process exit-75 self-restart of Cerebro >= 1.0.2: the
+	// operator coordinates config restarts itself through the scoped
+	// restart-required pod-template hash. Leaving the self-restart enabled would
+	// make every replica exit at once on a restart-required change, outside any
+	// rollout coordination. The operator owns this variable: a user-provided
+	// value is dropped to keep a single, coordinated restart path.
+	env := make([]corev1.EnvVar, 0, len(cb.Container().Env)+1)
+	for _, e := range cb.Container().Env {
+		if e.Name != cerebroRestartOnConfigChangeEnv {
+			env = append(env, e)
+		}
+	}
+	cb.Container().Env = append(env, corev1.EnvVar{Name: cerebroRestartOnConfigChangeEnv, Value: "false"})
 
 	// Compute ports
 	cb.WithPort([]corev1.ContainerPort{
