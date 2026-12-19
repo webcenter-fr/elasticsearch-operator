@@ -174,6 +174,20 @@ func (h *CerebroReconciler) Configure(ctx context.Context, req reconcile.Request
 			legacyVersion, defaultImage, defaultVersion)
 	}
 
+	if !shouldRolloutOnGeneratedConfigChange(o) {
+		ver := effectiveVersion(o)
+		switch configReloadCapabilityFor(ver) {
+		case capabilityNone:
+			h.Recorder().Eventf(o, corev1.EventTypeWarning, "ConfigUpdateStrategy",
+				"HotReload requires a Cerebro image >= 1.0.2 with full config hot-reload; spec.version=%q cannot apply config changes without a pod restart. Set spec.deployment.configUpdateStrategy=Restart or upgrade the image.",
+				ver)
+		case capabilityHostsOnly:
+			h.Recorder().Eventf(o, corev1.EventTypeWarning, "ConfigUpdateStrategy",
+				"Cerebro image %q only hot-reloads the hosts list; other config changes will neither roll the pod nor be reloaded in-process. Set spec.deployment.configUpdateStrategy=Restart or upgrade to >= 1.0.2.",
+				ver)
+		}
+	}
+
 	return h.MultiPhaseReconcilerAction.Configure(ctx, req, o, data, logger)
 }
 

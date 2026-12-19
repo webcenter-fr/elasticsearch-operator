@@ -13,6 +13,7 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	cerebrocrd "github.com/webcenter-fr/elasticsearch-operator/api/cerebro/v1"
 	elasticsearchcrd "github.com/webcenter-fr/elasticsearch-operator/api/elasticsearch/v1"
 	"github.com/webcenter-fr/elasticsearch-operator/api/shared"
@@ -39,6 +40,9 @@ func (t *CerebroControllerTestSuite) TestCerebroController() {
 		doCreateCerebroStep(),
 		doUpdateCerebroStep(),
 		doAddHostStep(),
+		doRestartRequiredConfigChangeStep(),
+		doRestartStrategyStep(),
+		doRestartStrategyConfigChangeStep(),
 		doMigrateLegacySecretStep(),
 		doDeleteCerebroStep(),
 	}
@@ -51,6 +55,24 @@ func doCreateCerebroStep() test.TestStep[*cerebrocrd.Cerebro] {
 		Name: "create",
 		Do: func(c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
 			logrus.Infof("=== Add new Cerebro %s/%s ===\n\n", key.Namespace, key.Name)
+
+			invalid := &cerebrocrd.Cerebro{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      key.Name + "-invalid",
+					Namespace: key.Namespace,
+				},
+				Spec: cerebrocrd.CerebroSpec{
+					Deployment: cerebrocrd.CerebroDeploymentSpec{
+						ConfigUpdateStrategy: "Invalid",
+					},
+				},
+			}
+			if err := c.Create(context.Background(), invalid); err == nil {
+				_ = c.Delete(context.Background(), invalid)
+				return errors.New("expected invalid configUpdateStrategy to be rejected")
+			} else if !k8serrors.IsInvalid(err) {
+				return fmt.Errorf("expected Invalid error for configUpdateStrategy, got %v", err)
+			}
 
 			cb := &cerebrocrd.Cerebro{
 				ObjectMeta: metav1.ObjectMeta{
@@ -165,6 +187,30 @@ func doCreateCerebroStep() test.TestStep[*cerebrocrd.Cerebro] {
 				t.Fatal(err)
 			}
 			assert.NotEmpty(t, dpl.OwnerReferences)
+			assert.Equal(t, cerebrocrd.ConfigUpdateStrategyHotReload, cb.Spec.Deployment.ConfigUpdateStrategy)
+			assert.Contains(t, dpl.Spec.Template.Annotations, fmt.Sprintf("%s/secret-%s", cerebrocrd.CerebroAnnotationKey, GetSecretNameForApplication(cb)))
+			assert.NotContains(t, dpl.Spec.Template.Annotations, fmt.Sprintf("%s/configmap-%s", cerebrocrd.CerebroAnnotationKey, GetConfigMapName(cb)))
+			assert.Contains(t, dpl.Spec.Template.Annotations, restartRequiredAnnotationKey)
+			var configVolume *corev1.Volume
+			for i := range dpl.Spec.Template.Spec.Volumes {
+				if dpl.Spec.Template.Spec.Volumes[i].Name == "config" {
+					configVolume = &dpl.Spec.Template.Spec.Volumes[i]
+				}
+			}
+			if assert.NotNil(t, configVolume) {
+				assert.NotNil(t, configVolume.Projected)
+			}
+			// The in-process exit-75 self-restart must be disabled: the operator
+			// coordinates restarts itself through the scoped hash annotation.
+			var restartEnv *corev1.EnvVar
+			for i := range dpl.Spec.Template.Spec.Containers[0].Env {
+				if dpl.Spec.Template.Spec.Containers[0].Env[i].Name == cerebroRestartOnConfigChangeEnv {
+					restartEnv = &dpl.Spec.Template.Spec.Containers[0].Env[i]
+				}
+			}
+			if assert.NotNil(t, restartEnv) {
+				assert.Equal(t, "false", restartEnv.Value)
+			}
 
 			// Status must be update
 			assert.NotEmpty(t, cb.Status.PhaseName)
@@ -314,6 +360,12 @@ func doAddHostStep() test.TestStep[*cerebrocrd.Cerebro] {
 				return err
 			}
 
+			dpl := &appv1.Deployment{}
+			if err = c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+				return err
+			}
+			data["podTemplateBefore"] = dpl.Spec.Template.DeepCopy()
+
 			// Add elasticsearch cluster
 			es := &elasticsearchcrd.Elasticsearch{
 				ObjectMeta: metav1.ObjectMeta{
@@ -423,6 +475,131 @@ func doAddHostStep() test.TestStep[*cerebrocrd.Cerebro] {
 			assert.Contains(t, cm.Data["application.yaml"], fmt.Sprintf("name: %s", key.Name))
 			assert.Contains(t, cm.Data["application.yaml"], fmt.Sprintf("host: https://%s-es.%s.svc:9200", key.Name, key.Namespace))
 
+			dpl := &appv1.Deployment{}
+			if err = c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(cb)}, dpl); err != nil {
+				t.Fatal(err)
+			}
+			before, ok := data["podTemplateBefore"].(*corev1.PodTemplateSpec)
+			if !ok {
+				t.Fatal("podTemplateBefore missing")
+			}
+			assert.Equal(t, *before, dpl.Spec.Template)
+
+			return nil
+		},
+	}
+}
+
+func doRestartStrategyStep() test.TestStep[*cerebrocrd.Cerebro] {
+	return test.TestStep[*cerebrocrd.Cerebro]{
+		Name: "restartStrategy",
+		Do: func(c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			logrus.Infof("=== Switch Cerebro %s/%s to Restart strategy ===\n\n", key.Namespace, key.Name)
+			if o == nil {
+				return errors.New("Cerebro is null")
+			}
+			o.Spec.Deployment.ConfigUpdateStrategy = cerebrocrd.ConfigUpdateStrategyRestart
+			return c.Update(context.Background(), o)
+		},
+		Check: func(t *testing.T, c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			annoKey := fmt.Sprintf("%s/configmap-%s", cerebrocrd.CerebroAnnotationKey, GetConfigMapName(o))
+			dpl := &appv1.Deployment{}
+			isTimeout, err := test.RunWithTimeout(func() error {
+				if err := c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+					return err
+				}
+				if _, ok := dpl.Spec.Template.Annotations[annoKey]; ok {
+					return nil
+				}
+				return errors.New("generated config checksum annotation not yet set")
+			}, time.Second*30, time.Second*1)
+			if err != nil || isTimeout {
+				t.Fatalf("Restart strategy did not add the generated config checksum: %v", err)
+			}
+			assert.Contains(t, dpl.Spec.Template.Annotations, annoKey)
+			// The scoped restart-required annotation owned by the HotReload strategy
+			// must be removed by the SSA apply when switching to Restart.
+			assert.NotContains(t, dpl.Spec.Template.Annotations, restartRequiredAnnotationKey)
+			return nil
+		},
+	}
+}
+
+func doRestartRequiredConfigChangeStep() test.TestStep[*cerebrocrd.Cerebro] {
+	return test.TestStep[*cerebrocrd.Cerebro]{
+		Name: "restartRequiredConfigChange",
+		Do: func(c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			logrus.Infof("=== Change restart-required Cerebro %s/%s config under HotReload strategy ===\n\n", key.Namespace, key.Name)
+			if o == nil {
+				return errors.New("Cerebro is null")
+			}
+			dpl := &appv1.Deployment{}
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+				return err
+			}
+			data["oldRestartRequiredHash"] = dpl.Spec.Template.Annotations[restartRequiredAnnotationKey]
+			// basePath is a restart-required field: it must roll the pod template
+			// even under the HotReload strategy.
+			o.Spec.Config = ptr.To("basePath: /cerebro\n")
+			return c.Update(context.Background(), o)
+		},
+		Check: func(t *testing.T, c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			old, _ := data["oldRestartRequiredHash"].(string)
+			require.NotEmpty(t, old)
+			dpl := &appv1.Deployment{}
+			isTimeout, err := test.RunWithTimeout(func() error {
+				if err := c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+					return err
+				}
+				current := dpl.Spec.Template.Annotations[restartRequiredAnnotationKey]
+				if current != "" && current != old {
+					return nil
+				}
+				return errors.New("restart-required hash not yet updated")
+			}, time.Second*30, time.Second*1)
+			if err != nil || isTimeout {
+				t.Fatalf("restart-required config change under HotReload did not roll the pod template: %v", err)
+			}
+			// The full generated config checksum must stay absent under HotReload.
+			assert.NotContains(t, dpl.Spec.Template.Annotations, fmt.Sprintf("%s/configmap-%s", cerebrocrd.CerebroAnnotationKey, GetConfigMapName(o)))
+			return nil
+		},
+	}
+}
+
+func doRestartStrategyConfigChangeStep() test.TestStep[*cerebrocrd.Cerebro] {
+	return test.TestStep[*cerebrocrd.Cerebro]{
+		Name: "restartStrategyConfigChange",
+		Do: func(c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			logrus.Infof("=== Change Cerebro %s/%s config under Restart strategy ===\n\n", key.Namespace, key.Name)
+			if o == nil {
+				return errors.New("Cerebro is null")
+			}
+			dpl := &appv1.Deployment{}
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+				return err
+			}
+			data["oldConfigChecksum"] = dpl.Spec.Template.Annotations[fmt.Sprintf("%s/configmap-%s", cerebrocrd.CerebroAnnotationKey, GetConfigMapName(o))]
+			o.Spec.Config = ptr.To("rest:\n  history:\n    size: 100\n")
+			return c.Update(context.Background(), o)
+		},
+		Check: func(t *testing.T, c client.Client, key types.NamespacedName, o *cerebrocrd.Cerebro, data map[string]any) (err error) {
+			old, _ := data["oldConfigChecksum"].(string)
+			annoKey := fmt.Sprintf("%s/configmap-%s", cerebrocrd.CerebroAnnotationKey, GetConfigMapName(o))
+			dpl := &appv1.Deployment{}
+			isTimeout, err := test.RunWithTimeout(func() error {
+				if err := c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: GetDeploymentName(o)}, dpl); err != nil {
+					return err
+				}
+				current := dpl.Spec.Template.Annotations[annoKey]
+				if current != "" && current != old {
+					return nil
+				}
+				return errors.New("generated config checksum not yet updated")
+			}, time.Second*30, time.Second*1)
+			if err != nil || isTimeout {
+				t.Fatalf("config change under Restart strategy did not roll the pod template: %v", err)
+			}
 			return nil
 		},
 	}

@@ -159,7 +159,37 @@ func renderCerebroConfig(base *cerebroConfig, overlays ...string) (string, error
 	return string(out), nil
 }
 
-// BuildConfigMap permit to generate config map
+// restartRequiredConfig is the subset of application.yaml that Cerebro cannot
+// apply by hot reload (mirrors restartOnlyDiff in disaster37/cerebro >= 1.0.2):
+// a change to basePath, data.path or auth.type requires a process restart.
+// All other fields (hosts, secret, es.gzip, rest.history.size, auth.settings)
+// are hot-reloadable and deliberately absent here.
+type restartRequiredConfig struct {
+	BasePath string `json:"basePath" yaml:"basePath"`
+	Data     struct {
+		Path string `json:"path" yaml:"path"`
+	} `json:"data" yaml:"data"`
+	Auth struct {
+		Type string `json:"type" yaml:"type"`
+	} `json:"auth" yaml:"auth"`
+}
+
+// restartRequiredChecksum returns a deterministic SHA-256 over only the
+// restart-required fields of the rendered application.yaml. It is used as a
+// pod-template annotation (restartRequiredAnnotationKey) so the Deployment
+// rolls exactly when one of these fields changes, and never on hot-reloadable
+// edits, mirroring the cerebro.io/restart-required-sha256 annotation of the
+// cerebro Helm chart.
+func restartRequiredChecksum(applicationYaml string) (string, error) {
+	cfg := restartRequiredConfig{}
+	if err := yaml.Unmarshal([]byte(applicationYaml), &cfg); err != nil {
+		return "", errors.Wrap(err, "Error when parse application.yaml to extract restart-required fields")
+	}
+
+	return computeChecksum("restart-required config", cfg)
+}
+
+// buildConfigMaps permit to generate config map
 func buildConfigMaps(cb *cerebrocrd.Cerebro, esList []elasticsearchcrd.Elasticsearch, externalList []cerebrocrd.ElasticsearchExternalRef) (configMaps []*corev1.ConfigMap, err error) {
 	configMaps = make([]*corev1.ConfigMap, 0, 1)
 

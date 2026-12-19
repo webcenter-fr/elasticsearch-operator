@@ -34,8 +34,29 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 	dpls = make([]*appv1.Deployment, 0, 1)
 	checksumAnnotations := map[string]string{}
 
-	// checksum for configmap
+	// Generated <name>-config-cb ConfigMap is mounted via a projected volume.
+	// Under Restart, its full content checksum rolls the pod on any config change.
+	// Under HotReload (default), only a scoped hash over the restart-required
+	// fields (basePath, data.path, auth.type) is set as pod-template annotation:
+	// the pod rolls exactly when one of these changes, while hot-reloadable edits
+	// (hosts, es.gzip, rest.history.size, auth.settings) propagate through the
+	// projected volume and the in-process config watcher without a rollout.
+	// External ConfigMaps consumed via env/envFrom and all Secrets are
+	// env-injected and always retain full checksums in both modes.
+	generatedCMName := GetConfigMapName(cerebro)
 	for _, cm := range configMapsChecksum {
+		if cm.Name == generatedCMName && !shouldRolloutOnGeneratedConfigChange(cerebro) {
+			raw, ok := cm.Data["application.yaml"]
+			if !ok {
+				return nil, errors.Errorf("configMap %s has no application.yaml key", cm.Name)
+			}
+			sum, err := restartRequiredChecksum(raw)
+			if err != nil {
+				return nil, err
+			}
+			checksumAnnotations[restartRequiredAnnotationKey] = sum
+			continue
+		}
 		sum, err := computeChecksum(cm.Name, cm.Data)
 		if err != nil {
 			return nil, err
@@ -120,6 +141,20 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 				},
 			},
 		}, k8sbuilder.Merge)
+
+	// Disable the in-process exit-75 self-restart of Cerebro >= 1.0.2: the
+	// operator coordinates config restarts itself through the scoped
+	// restart-required pod-template hash. Leaving the self-restart enabled would
+	// make every replica exit at once on a restart-required change, outside any
+	// rollout coordination. The operator owns this variable: a user-provided
+	// value is dropped to keep a single, coordinated restart path.
+	env := make([]corev1.EnvVar, 0, len(cb.Container().Env)+1)
+	for _, e := range cb.Container().Env {
+		if e.Name != cerebroRestartOnConfigChangeEnv {
+			env = append(env, e)
+		}
+	}
+	cb.Container().Env = append(env, corev1.EnvVar{Name: cerebroRestartOnConfigChangeEnv, Value: "false"})
 
 	// Compute ports
 	cb.WithPort([]corev1.ContainerPort{
@@ -231,8 +266,10 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 	ptb.WithAnnotations(map[string]string{
 		cerebrocrd.CerebroAnnotationKey: "true",
 	}).
-		WithAnnotations(cerebro.Spec.Deployment.Annotations, k8sbuilder.Merge).
-		WithAnnotations(checksumAnnotations, k8sbuilder.Merge)
+		WithAnnotations(cerebro.Spec.Deployment.Annotations, k8sbuilder.Merge)
+	for k, v := range checksumAnnotations {
+		ptb.PodTemplate().Annotations[k] = v
+	}
 
 	// Compute NodeSelector
 	ptb.WithNodeSelector(cerebro.Spec.Deployment.NodeSelector, k8sbuilder.Merge)
@@ -251,9 +288,15 @@ func buildDeployments(cerebro *cerebrocrd.Cerebro, secretsChecksum []*corev1.Sec
 		{
 			Name: "config",
 			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: GetConfigMapName(cerebro),
+				Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{
+							ConfigMap: &corev1.ConfigMapProjection{
+								LocalObjectReference: corev1.LocalObjectReference{
+									Name: GetConfigMapName(cerebro),
+								},
+							},
+						},
 					},
 				},
 			},

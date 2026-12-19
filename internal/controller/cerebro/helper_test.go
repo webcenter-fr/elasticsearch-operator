@@ -77,7 +77,7 @@ func TestGetContainerImage(t *testing.T) {
 		},
 		Spec: cerebrocrd.CerebroSpec{},
 	}
-	assert.Equal(t, "ghcr.io/disaster37/cerebro:v0.1.0", GetContainerImage(o))
+	assert.Equal(t, "ghcr.io/disaster37/cerebro:"+defaultVersion, GetContainerImage(o))
 
 	// When version is specified
 	o.Spec.Version = "v0.2.0"
@@ -90,7 +90,7 @@ func TestGetContainerImage(t *testing.T) {
 	// When the legacy `latest` default is still persisted, it is remapped
 	o.Spec.Image = ""
 	o.Spec.Version = "latest"
-	assert.Equal(t, "ghcr.io/disaster37/cerebro:v0.1.0", GetContainerImage(o))
+	assert.Equal(t, "ghcr.io/disaster37/cerebro:"+defaultVersion, GetContainerImage(o))
 }
 
 func TestIsLegacyVersion(t *testing.T) {
@@ -161,4 +161,57 @@ func TestGetAnnotations(t *testing.T) {
 	expectedAnnotations["foo"] = "bar"
 
 	assert.Equal(t, expectedAnnotations, getAnnotations(o, map[string]string{"foo": "bar"}))
+}
+
+func TestShouldRolloutOnGeneratedConfigChange(t *testing.T) {
+	assert.False(t, shouldRolloutOnGeneratedConfigChange(nil))
+	assert.False(t, shouldRolloutOnGeneratedConfigChange(&cerebrocrd.Cerebro{}))
+	assert.False(t, shouldRolloutOnGeneratedConfigChange(&cerebrocrd.Cerebro{
+		Spec: cerebrocrd.CerebroSpec{
+			Deployment: cerebrocrd.CerebroDeploymentSpec{
+				ConfigUpdateStrategy: cerebrocrd.ConfigUpdateStrategyHotReload,
+			},
+		},
+	}))
+	assert.True(t, shouldRolloutOnGeneratedConfigChange(&cerebrocrd.Cerebro{
+		Spec: cerebrocrd.CerebroSpec{
+			Deployment: cerebrocrd.CerebroDeploymentSpec{
+				ConfigUpdateStrategy: cerebrocrd.ConfigUpdateStrategyRestart,
+			},
+		},
+	}))
+}
+
+func TestEffectiveVersionAndConfigReloadCapability(t *testing.T) {
+	cases := []struct {
+		version     string
+		wantVersion string
+		wantCap     configReloadCapability
+	}{
+		{"", defaultVersion, capabilityFull},
+		{"latest", defaultVersion, capabilityFull},
+		{"v0.1.0", "v0.1.0", capabilityNone},
+		{"0.1.0", "0.1.0", capabilityNone},
+		{"0.0.6", "0.0.6", capabilityNone},
+		{"v0.0.6", "v0.0.6", capabilityNone},
+		{"1.0.0", "1.0.0", capabilityHostsOnly},
+		{"v1.0.0", "v1.0.0", capabilityHostsOnly},
+		{"1.0.1", "1.0.1", capabilityHostsOnly},
+		{"1.0.2", "1.0.2", capabilityFull},
+		{"v1.0.2", "v1.0.2", capabilityFull},
+		{"1.1.0", "1.1.0", capabilityFull},
+		{"2.0.0", "2.0.0", capabilityFull},
+		{"dev", "dev", capabilityFull},
+		// Unknown or unparseable tags are treated pessimistically.
+		{"bogus", "bogus", capabilityNone},
+		{"1.0", "1.0", capabilityNone},
+		{"1.0.x", "1.0.x", capabilityNone},
+		{"0.0.7", "0.0.7", capabilityNone},
+	}
+	for _, tc := range cases {
+		o := &cerebrocrd.Cerebro{Spec: cerebrocrd.CerebroSpec{Version: tc.version}}
+		assert.Equal(t, tc.wantVersion, effectiveVersion(o), "version %q", tc.version)
+		assert.Equal(t, tc.wantCap, configReloadCapabilityFor(effectiveVersion(o)), "version %q", tc.version)
+	}
+	assert.Equal(t, defaultVersion, effectiveVersion(nil))
 }

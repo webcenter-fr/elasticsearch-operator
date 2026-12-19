@@ -59,7 +59,7 @@ BUILDX_BUILDER_FLAG = $(if $(BUILDX_BUILDER),--builder $(BUILDX_BUILDER),)
 buildx-ensure-builder: ## Ensure the remote buildx builder is registered.
 	@if [ -n "$(BUILDX_BUILDER)" ]; then docker buildx create --name $(BUILDX_BUILDER) --driver remote $(BUILDKIT_ADDR) >/dev/null 2>&1 || true; fi
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.25.x
+ENVTEST_K8S_VERSION = 1.36.0
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -96,9 +96,9 @@ help: ## Display this help.
 ##@ Development
 
 .PHONY: manifests
-manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
-	$(CONTROLLER_GEN) rbac:roleName=elastic-operator crd:crdVersions=v1,generateEmbeddedObjectMeta=true webhook paths="./..." output:crd:artifacts:config=config/crd/bases
-	@go run ./hack/strip-crd-cel-validations
+manifests: controller-gen crd ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
+	$(CONTROLLER_GEN) rbac:roleName=elasticsearch-operator crd:generateEmbeddedObjectMeta=true webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CRD) clean-crd --crd-file 'config/crd/bases/*.yaml'
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -191,11 +191,15 @@ $(LOCALBIN):
 ## Tool Binaries
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
+CRD ?= $(LOCALBIN)/crd
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 
 ## Tool Versions
+# Aligned on the versions pinned by the Dagger pipeline (ci/dagger/main.go),
+# which is the source of truth for generated files.
 KUSTOMIZE_VERSION ?= v5.4.3
-CONTROLLER_TOOLS_VERSION ?= v0.21.0
+CONTROLLER_TOOLS_VERSION ?= v0.18.0
+CRD_VERSION ?= v0.1.9
 
 KUSTOMIZE_INSTALL_SCRIPT ?= "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh"
 .PHONY: kustomize
@@ -207,6 +211,11 @@ $(KUSTOMIZE): $(LOCALBIN)
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
 $(CONTROLLER_GEN): $(LOCALBIN)
 	test -s $(LOCALBIN)/controller-gen || GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION)
+
+.PHONY: crd
+crd: $(CRD) ## Download the clean-crd tool locally if necessary (same binary as the Dagger pipeline).
+$(CRD): $(LOCALBIN)
+	test -s $(LOCALBIN)/crd || GOBIN=$(LOCALBIN) go install github.com/disaster37/operator-sdk-extra/cmd/crd@$(CRD_VERSION)
 
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download envtest-setup locally if necessary.
