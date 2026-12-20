@@ -1906,7 +1906,7 @@ func (t *ElasticsearchControllerTestSuite) TestElasticsearchControllerHotLoopPre
 	es = &elasticsearchcrd.Elasticsearch{}
 	assert.NoError(t.T(), c.Get(ctx, key, es))
 	lastObservedGeneration := es.GetStatus().GetObservedGeneration()
-	es.Spec.NodeGroups[0].Deployment.Replicas = 2
+	es.Spec.NodeGroups[0].Replicas = 2
 	assert.NoError(t.T(), c.Update(ctx, es))
 	waitObservedGeneration(t.T(), c, key, lastObservedGeneration)
 
