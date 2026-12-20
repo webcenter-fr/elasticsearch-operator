@@ -300,6 +300,7 @@ metadata:
           },
           "spec": {
             "deployment": {
+              "configUpdateStrategy": "HotReload",
               "replicas": 1,
               "resources": {
                 "limits": {
@@ -1078,10 +1079,10 @@ metadata:
         }
       ]
     capabilities: Basic Install
-    createdAt: "2026-11-04T13:33:53Z"
+    createdAt: "2026-12-19T19:27:29Z"
     operators.operatorframework.io/builder: operator-sdk-v1.39.2
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
-  name: elasticsearch-operator.v1.0.4-rc.450
+  name: elasticsearch-operator.v1.0.4-rc.456
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -1090,14 +1091,6 @@ spec:
     - kind: Cerebro
       name: cerebroes.cerebro.k8s.webcenter.fr
       version: v1
-      specDescriptors:
-      - description: |-
-          ConfigUpdateStrategy controls whether generated config changes roll the pod.
-          HotReload is the default because Cerebro hot-reloads generated `hosts` changes
-          without a pod restart; it requires a Cerebro image that contains this feature.
-          Set to Restart when pinning a pre-hot-reload image or when a pod rollout is preferred.
-        displayName: Config Update Strategy
-        path: deployment.configUpdateStrategy
     - description: ComponentTemplate is the Schema for the componenttemplates API
       displayName: Component Template
       kind: ComponentTemplate
@@ -4180,7 +4173,7 @@ spec:
                   value: "10"
                 - name: RATE_LIMITER_BURST
                   value: "100"
-                image: quay.io/webcenter/elasticsearch-operator:1.0.4-rc.450
+                image: quay.io/webcenter/elasticsearch-operator:1.0.4-rc.456
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -4284,7 +4277,7 @@ spec:
     name: webcenter.fr
     url: https://github.com/webcenter-fr/elasticsearch-operator
   replaces: elasticsearch-operator.v0.0.48
-  version: 1.0.4-rc.450
+  version: 1.0.4-rc.456
   webhookdefinitions:
   - admissionReviewVersions:
     - v1
