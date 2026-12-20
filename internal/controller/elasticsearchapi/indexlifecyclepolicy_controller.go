@@ -22,10 +22,11 @@ import (
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/controller/remote"
 	"github.com/sirupsen/logrus"
 	elasticsearchapicrd "github.com/webcenter-fr/elasticsearch-operator/api/elasticsearchapi/v1"
+	"github.com/webcenter-fr/elasticsearch-operator/internal/controller/common"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	k8scontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -91,10 +92,11 @@ func (r *IndexLifecyclePolicyReconciler) Reconcile(ctx context.Context, req reco
 // SetupWithManager sets up the controller with the Manager.
 func (r *IndexLifecyclePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&elasticsearchapicrd.IndexLifecyclePolicy{}).
-		WithOptions(k8scontroller.Options{
-			RateLimiter: controller.DefaultControllerRateLimiter[reconcile.Request](),
-		}).
+		For(&elasticsearchapicrd.IndexLifecyclePolicy{},
+			builder.WithPredicates(
+				common.NewPrimaryObjectPredicate(indexLifecyclePolicyName),
+			)).
+		WithOptions(common.ControllerOptions(indexLifecyclePolicyName)).
 		Complete(r)
 }
 

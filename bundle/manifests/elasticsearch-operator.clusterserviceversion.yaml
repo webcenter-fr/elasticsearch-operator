@@ -3169,6 +3169,9 @@ spec:
         displayName: Version
         path: version
       version: v1
+    - kind: PrometheusRule
+      name: prometheusrules.monitoring.coreos.com
+      version: v1
     - description: RoleMapping is the Schema for the rolemappings API
       displayName: Role Mapping
       kind: RoleMapping
@@ -4167,6 +4170,16 @@ spec:
                   value: INFO
                 - name: LOG_FORMATTER
                   value: json
+                - name: MAX_CONCURRENT_RECONCILES
+                  value: "1"
+                - name: RATE_LIMITER_BASE_DELAY
+                  value: 1s
+                - name: RATE_LIMITER_MAX_DELAY
+                  value: 1000s
+                - name: RATE_LIMITER_QPS
+                  value: "10"
+                - name: RATE_LIMITER_BURST
+                  value: "100"
                 image: quay.io/webcenter/elasticsearch-operator:1.0.4-rc.450
                 livenessProbe:
                   httpGet:

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 func (t *ElasticsearchControllerTestSuite) TestElasticsearchController() {
@@ -1777,4 +1778,154 @@ func TestGetElasticsearchAddresses(t *testing.T) {
 			"http://test-master-es-1.test-master-headless-es.default.svc:9200",
 		}, addresses)
 	})
+}
+
+// sumMetricSeries sums every series of the named Prometheus metric whose labels
+// match the given ones. It reads the controller-runtime metrics registry, which
+// also holds the elasticsearch_operator_* metrics and the controller-runtime
+// built-ins.
+func sumMetricSeries(t *testing.T, name string, match map[string]string) float64 {
+	families, err := crmetrics.Registry.Gather()
+	assert.NoError(t, err)
+
+	total := 0.0
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			labels := make(map[string]string, len(m.GetLabel()))
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			matches := true
+			for k, v := range match {
+				if labels[k] != v {
+					matches = false
+					break
+				}
+			}
+			if !matches {
+				continue
+			}
+
+			if m.GetCounter() != nil {
+				total += m.GetCounter().GetValue()
+			} else if m.GetGauge() != nil {
+				total += m.GetGauge().GetValue()
+			}
+		}
+	}
+
+	return total
+}
+
+// waitMetricAbove waits until the sum of the matching metric series is strictly
+// above the given value, and returns the last observed value.
+func waitMetricAbove(t *testing.T, name string, match map[string]string, above float64, timeout time.Duration) float64 {
+	var last float64
+	isTimeout, err := test.RunWithTimeout(func() error {
+		last = sumMetricSeries(t, name, match)
+		if last > above {
+			return nil
+		}
+		return fmt.Errorf("%s not yet above %v (current: %v)", name, above, last)
+	}, timeout, time.Second)
+	if err != nil || isTimeout {
+		t.Fatalf("metric %s did not increase: %s", name, err)
+	}
+
+	return last
+}
+
+// TestElasticsearchControllerHotLoopPrevention asserts the SSA hot-loop
+// prevention wiring end-to-end:
+//   - a status-only update of the primary CR is dropped by the generation-changed
+//     predicate (and counted as a filtered event),
+//   - the StatefulSet classification is instrumented through the diff metrics,
+//   - an unchanged cluster does not re-apply its StatefulSets,
+//   - a spec change still triggers a reconcile,
+//   - deletion still completes through the finalizer.
+//
+// Note: the SSA dry-run pre-filter reports a local diff for StatefulSets even in
+// steady state, because the live object carries API-server defaults (revision
+// history limit, pod management policy, container defaults, ...) that the expected
+// object does not declare, while the SSA dry-run response does. The pre-filter
+// therefore mostly reports result="performed" here, so this test does not assert
+// on the skipped/performed split: it asserts the outcome that matters, that no
+// StatefulSet is re-applied.
+func (t *ElasticsearchControllerTestSuite) TestElasticsearchControllerHotLoopPrevention() {
+	ctx := context.Background()
+	c := t.k8sClient
+	key := types.NamespacedName{Name: "t-es-hotloop-" + helper.RandomString(8), Namespace: "default"}
+	controllerLabels := map[string]string{"controller": "elasticsearch"}
+
+	es := newMinimalElasticsearch(key.Name, key.Namespace, []elasticsearchcrd.ElasticsearchNodeGroupSpec{testNodeGroup("test", 1)})
+	assert.NoError(t.T(), c.Create(ctx, es))
+	waitObservedGeneration(t.T(), c, key, 0)
+
+	stsName := GetNodeGroupName(es, "test")
+	sts := &appv1.StatefulSet{}
+	assert.NoError(t.T(), c.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: stsName}, sts))
+	resourceVersionBefore := sts.ResourceVersion
+
+	// A status-only update does not bump metadata.generation, so the predicate
+	// must drop the event and count it as filtered.
+	filteredLabels := map[string]string{"controller": "elasticsearch", "event_type": "update"}
+	filteredBefore := sumMetricSeries(t.T(), "elasticsearch_operator_predicate_filtered_events_total", filteredLabels)
+
+	es = &elasticsearchcrd.Elasticsearch{}
+	assert.NoError(t.T(), c.Get(ctx, key, es))
+	es.Status.Health = "green"
+	assert.NoError(t.T(), c.Status().Update(ctx, es))
+
+	waitMetricAbove(t.T(), "elasticsearch_operator_predicate_filtered_events_total", filteredLabels, filteredBefore, 30*time.Second)
+
+	// Trigger a reconcile without changing the Elasticsearch spec: label a child
+	// object the controller owns. The StatefulSet is then classified while
+	// unchanged, which is the steady-state case the drift pre-filter targets.
+	sa := &corev1.ServiceAccount{}
+	assert.NoError(t.T(), c.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: GetServiceAccountName(es)}, sa))
+	if sa.Labels == nil {
+		sa.Labels = map[string]string{}
+	}
+	sa.Labels["hotloop-test"] = "true"
+	assert.NoError(t.T(), c.Update(ctx, sa))
+
+	// The StatefulSet classification is instrumented: the metrics adapter reports
+	// either a skipped or a performed SSA dry-run for it.
+	classificationsBefore := sumMetricSeries(t.T(), "elasticsearch_operator_ssa_dryrun_total", controllerLabels)
+	waitMetricAbove(t.T(), "elasticsearch_operator_ssa_dryrun_total", controllerLabels, classificationsBefore, 60*time.Second)
+
+	// Steady state: the unchanged StatefulSet must not be applied again.
+	assert.NoError(t.T(), c.Get(ctx, types.NamespacedName{Namespace: key.Namespace, Name: stsName}, sts))
+	assert.Equal(t.T(), resourceVersionBefore, sts.ResourceVersion, "an unchanged cluster must not re-apply its StatefulSet")
+
+	// Spec change: metadata.generation changes, so the reconcile must run.
+	es = &elasticsearchcrd.Elasticsearch{}
+	assert.NoError(t.T(), c.Get(ctx, key, es))
+	lastObservedGeneration := es.GetStatus().GetObservedGeneration()
+	es.Spec.NodeGroups[0].Deployment.Replicas = 2
+	assert.NoError(t.T(), c.Update(ctx, es))
+	waitObservedGeneration(t.T(), c, key, lastObservedGeneration)
+
+	// Deletion must still complete: the apiserver bumps metadata.generation when
+	// the deletion timestamp is set on an object with pending finalizers, so the
+	// predicate lets the event through.
+	gracePeriod := int64(0)
+	assert.NoError(t.T(), c.Delete(ctx, es, &client.DeleteOptions{GracePeriodSeconds: &gracePeriod}))
+	isTimeout, err := test.RunWithTimeout(func() error {
+		if err := c.Get(ctx, key, &elasticsearchcrd.Elasticsearch{}); err != nil {
+			if k8serrors.IsNotFound(err) {
+				return nil
+			}
+
+			return err
+		}
+
+		return errors.New("not yet deleted")
+	}, 60*time.Second, time.Second)
+	assert.False(t.T(), isTimeout, "Elasticsearch must be deleted, finalizer removed")
+	assert.NoError(t.T(), err)
 }

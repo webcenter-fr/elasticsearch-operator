@@ -30,8 +30,8 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	k8scontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -104,13 +104,14 @@ func (r *ElasticsearchDiscoverReconciler) Reconcile(ctx context.Context, req rec
 func (h *ElasticsearchDiscoverReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		Named("discoverElasticsearch").
-		For(&discovercrd.Elasticsearch{}).
+		For(&discovercrd.Elasticsearch{},
+			builder.WithPredicates(
+				common.NewPrimaryObjectPredicate("discoverElasticsearch"),
+			)).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(watchSecret(h.Client()))).
 		Watches(&elasticsearchcrd.Elasticsearch{}, handler.EnqueueRequestsFromMapFunc(watchElasticsearch(h.Client()))).
-		WithOptions(k8scontroller.Options{
-			RateLimiter: controller.DefaultControllerRateLimiter[reconcile.Request](),
-		})
+		WithOptions(common.ControllerOptions("discoverElasticsearch"))
 
 	return ctrlBuilder.Complete(h)
 }

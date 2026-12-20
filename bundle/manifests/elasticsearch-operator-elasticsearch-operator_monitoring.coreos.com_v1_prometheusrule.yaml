@@ -1,0 +1,63 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+  name: elasticsearch-operator-elasticsearch-operator
+spec:
+  groups:
+  - name: elasticsearch-operator.hotloop
+    rules:
+    - alert: ElasticsearchOperatorReconcileHotLoop
+      annotations:
+        description: More than 2 reconciles/s sustained on one controller. Correlate with elasticsearch_operator_predicate_filtered_events_total and elasticsearch_operator_ssa_dryrun_total.
+        summary: High reconcile rate on controller {{ $labels.controller }}
+      expr: sum by (controller) (rate(controller_runtime_reconcile_total[5m])) > 2
+      for: 10m
+      labels:
+        severity: warning
+    - alert: ElasticsearchOperatorFilteredEventStorm
+      annotations:
+        description: Status/metadata-only writes are generating watch events faster than 5/s. These are being filtered, but they indicate self-triggered writes; check elasticsearch_operator_status_updates_total{result="performed"}.
+        summary: Many non-generation watch events on {{ $labels.controller }} (filtered by the predicate)
+      expr: sum by (controller) (rate(elasticsearch_operator_predicate_filtered_events_total[5m])) > 5
+      for: 10m
+      labels:
+        severity: warning
+    - alert: ElasticsearchOperatorStatusWriteLoop
+      annotations:
+        description: Status subresource is being written more than once per 5s per controller - a status field is dirtied every loop. Check OnSuccess/Configure status mutations.
+        summary: '{{ $labels.controller }} writes status on most reconciles'
+      expr: sum by (controller) (rate(elasticsearch_operator_status_updates_total{result="performed"}[5m])) > 0.2
+      for: 10m
+      labels:
+        severity: warning
+    - alert: ElasticsearchOperatorDryRunPreFilterIneffective
+      annotations:
+        description: Over 90% of classifications run a real dry-run PATCH. Either the objects genuinely churn, or the local pre-filter sees a diff the dry-run does not (normalization gap, e.g. server-injected fields like pod-template creationTimestamp).
+        summary: SSA dry-run pre-filter rarely skips on {{ $labels.controller }}
+      expr: |-
+        (
+          sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total{result="performed"}[15m]))
+            > 0.9 * sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total[15m]))
+        )
+        and
+        sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total{result="skipped"}[15m])) > 0
+      for: 15m
+      labels:
+        severity: warning
+  - name: elasticsearch-operator.health
+    rules:
+    - alert: ElasticsearchOperatorReconcileErrors
+      expr: sum by (controller) (rate(controller_runtime_reconcile_errors_total[5m])) > 0
+      for: 5m
+      labels:
+        severity: critical
+    - alert: ElasticsearchOperatorWorkqueueBacklog
+      annotations:
+        description: Workqueue depth above 100 - reconciles are backing up (hot loop or slow reconciles).
+      expr: sum by (name) (workqueue_depth) > 100
+      for: 15m
+      labels:
+        severity: warning

@@ -64,6 +64,19 @@ spec:
           value: "INFO"
         - name: LOG_FORMATTER
           value: "json"
+        # Per-controller tuning, applied by common.ControllerOptions. The defaults
+        # below reproduce the built-in behavior; change them here to tune (or roll
+        # back) a deployment without rebuilding the operator.
+        - name: MAX_CONCURRENT_RECONCILES
+          value: "1"
+        - name: RATE_LIMITER_BASE_DELAY
+          value: "1s"
+        - name: RATE_LIMITER_MAX_DELAY
+          value: "1000s"
+        - name: RATE_LIMITER_QPS
+          value: "10"
+        - name: RATE_LIMITER_BURST
+          value: "100"
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

@@ -1,0 +1,82 @@
+# Prometheus alerting rules for hot-loop detection and operator health.
+#
+# The metrics referenced here are:
+#   - controller_runtime_reconcile_total / controller_runtime_reconcile_errors_total
+#     and workqueue_depth (controller-runtime built-ins)
+#   - elasticsearch_operator_predicate_filtered_events_total (watch events dropped by
+#     the generation-changed predicate: status/metadata-only writes)
+#   - elasticsearch_operator_ssa_dryrun_total (SSA dry-run skipped by the local drift
+#     pre-filter vs really performed)
+#   - elasticsearch_operator_status_updates_total (deferred status writes)
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: elasticsearch-operator
+  namespace: system
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+spec:
+  groups:
+    - name: elasticsearch-operator.hotloop
+      rules:
+        - alert: ElasticsearchOperatorReconcileHotLoop
+          # controller_runtime_reconcile_total carries {controller, result} labels
+          # (no per-resource name label), so the rate is aggregated per controller.
+          expr: sum by (controller) (rate(controller_runtime_reconcile_total[5m])) > 2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High reconcile rate on controller {{ $labels.controller }}"
+            description: "More than 2 reconciles/s sustained on one controller. Correlate with elasticsearch_operator_predicate_filtered_events_total and elasticsearch_operator_ssa_dryrun_total."
+        - alert: ElasticsearchOperatorFilteredEventStorm
+          expr: sum by (controller) (rate(elasticsearch_operator_predicate_filtered_events_total[5m])) > 5
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Many non-generation watch events on {{ $labels.controller }} (filtered by the predicate)"
+            description: "Status/metadata-only writes are generating watch events faster than 5/s. These are being filtered, but they indicate self-triggered writes; check elasticsearch_operator_status_updates_total{result=\"performed\"}."
+        - alert: ElasticsearchOperatorStatusWriteLoop
+          expr: sum by (controller) (rate(elasticsearch_operator_status_updates_total{result="performed"}[5m])) > 0.2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.controller }} writes status on most reconciles"
+            description: "Status subresource is being written more than once per 5s per controller - a status field is dirtied every loop. Check OnSuccess/Configure status mutations."
+        # Known limitation: StatefulSets (the only classification wired to the
+        # pre-filter today) never skip, because the live object carries
+        # API-server defaults the expected object does not declare, so the local
+        # comparison always reports a diff. The skipped-rate guard below keeps
+        # this alert silent for such controllers (skipped stays 0) while still
+        # catching controllers that can skip but rarely do.
+        - alert: ElasticsearchOperatorDryRunPreFilterIneffective
+          expr: |
+            (
+              sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total{result="performed"}[15m]))
+                > 0.9 * sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total[15m]))
+            )
+            and
+            sum by (controller) (rate(elasticsearch_operator_ssa_dryrun_total{result="skipped"}[15m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "SSA dry-run pre-filter rarely skips on {{ $labels.controller }}"
+            description: "Over 90% of classifications run a real dry-run PATCH. Either the objects genuinely churn, or the local pre-filter sees a diff the dry-run does not (normalization gap, e.g. server-injected fields like pod-template creationTimestamp)."
+    - name: elasticsearch-operator.health
+      rules:
+        - alert: ElasticsearchOperatorReconcileErrors
+          expr: sum by (controller) (rate(controller_runtime_reconcile_errors_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+        - alert: ElasticsearchOperatorWorkqueueBacklog
+          expr: sum by (name) (workqueue_depth) > 100
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            description: "Workqueue depth above 100 - reconciles are backing up (hot loop or slow reconciles)."

@@ -30,8 +30,8 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	k8scontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -104,13 +104,14 @@ func (r *LogstashDiscoverReconciler) Reconcile(ctx context.Context, req reconcil
 func (h *LogstashDiscoverReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		Named("discoverLogstash").
-		For(&discovercrd.Logstash{}).
+		For(&discovercrd.Logstash{},
+			builder.WithPredicates(
+				common.NewPrimaryObjectPredicate("discoverLogstash"),
+			)).
 		Owns(&corev1.Secret{}).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(watchSecret(h.Client()))).
 		Watches(&logstashcrd.Logstash{}, handler.EnqueueRequestsFromMapFunc(watchLogstash(h.Client()))).
-		WithOptions(k8scontroller.Options{
-			RateLimiter: controller.DefaultControllerRateLimiter[reconcile.Request](),
-		})
+		WithOptions(common.ControllerOptions("discoverLogstash"))
 
 	return ctrlBuilder.Complete(h)
 }
