@@ -1079,10 +1079,10 @@ metadata:
         }
       ]
     capabilities: Basic Install
-    createdAt: "2026-12-19T19:27:29Z"
+    createdAt: "2026-12-21T16:49:23Z"
     operators.operatorframework.io/builder: operator-sdk-v1.39.2
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
-  name: elasticsearch-operator.v1.0.4-rc.456
+  name: elasticsearch-operator.v1.0.4-rc.462
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -4170,7 +4170,7 @@ spec:
                   value: "10"
                 - name: RATE_LIMITER_BURST
                   value: "100"
-                image: quay.io/webcenter/elasticsearch-operator:1.0.4-rc.456
+                image: quay.io/webcenter/elasticsearch-operator:1.0.4-rc.462
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -4274,7 +4274,7 @@ spec:
     name: webcenter.fr
     url: https://github.com/webcenter-fr/elasticsearch-operator
   replaces: elasticsearch-operator.v0.0.48
-  version: 1.0.4-rc.456
+  version: 1.0.4-rc.462
   webhookdefinitions:
   - admissionReviewVersions:
     - v1
