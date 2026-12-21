@@ -22,10 +22,11 @@ import (
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/controller/remote"
 	"github.com/sirupsen/logrus"
 	kibanaapicrd "github.com/webcenter-fr/elasticsearch-operator/api/kibanaapi/v1"
+	"github.com/webcenter-fr/elasticsearch-operator/internal/controller/common"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	k8scontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -93,10 +94,11 @@ func (r *UserSpaceReconciler) Reconcile(ctx context.Context, req reconcile.Reque
 // SetupWithManager sets up the controller with the Manager.
 func (r *UserSpaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&kibanaapicrd.UserSpace{}).
-		WithOptions(k8scontroller.Options{
-			RateLimiter: controller.DefaultControllerRateLimiter[reconcile.Request](),
-		}).
+		For(&kibanaapicrd.UserSpace{},
+			builder.WithPredicates(
+				common.NewPrimaryObjectPredicate(userSpaceName),
+			)).
+		WithOptions(common.ControllerOptions(userSpaceName)).
 		Complete(r)
 }
 

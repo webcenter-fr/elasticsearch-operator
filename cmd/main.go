@@ -186,7 +186,7 @@ func main() {
 			DefaultNamespaces: cacheNamespaces,
 		},
 		Controller: config.Controller{
-			MaxConcurrentReconciles: 1,
+			MaxConcurrentReconciles: common.GetEnvInt(common.EnvMaxConcurrentReconciles, 1),
 			RecoverPanic:            ptr.To(true),
 		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily

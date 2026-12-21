@@ -3,7 +3,6 @@ package elasticsearch
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"emperror.dev/errors"
@@ -12,7 +11,6 @@ import (
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/controller/certificate"
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/controller/multiphase"
 	"github.com/disaster37/operator-sdk-extra/v3/pkg/helper"
-	ssa "github.com/disaster37/operator-sdk-extra/v3/pkg/helper/ssa"
 	"github.com/sirupsen/logrus"
 	elasticsearchcrd "github.com/webcenter-fr/elasticsearch-operator/api/elasticsearch/v1"
 	"github.com/webcenter-fr/elasticsearch-operator/internal/controller/common"
@@ -22,9 +20,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	condition "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -55,6 +51,11 @@ func newStatefulsetReconciler(client client.Client, recorder record.EventRecorde
 			StatefulsetCondition,
 			recorder,
 			common.FieldManager,
+			// Local drift pre-filter: unchanged StatefulSets skip the SSA dry-run
+			// API call, with a real dry-run forced every common.DriftCheckInterval-th
+			// classification to still catch server-side drift.
+			multiphase.WithDriftChecker(common.SharedDriftChecker),
+			multiphase.WithDiffMetrics(common.NewMetricsAdapter(name)),
 		),
 		isOpenshift: isOpenshift,
 	}
@@ -312,6 +313,12 @@ func (r *statefulsetReconciler) Read(ctx context.Context, o *elasticsearchcrd.El
 		}
 	}
 	common.InjectTypeMeta(r.Client().Scheme(), expectedSts...)
+	// Strip the pod-template creationTimestamp on the expected objects as well, so
+	// the local drift pre-filter (ssa.IsLocalDiff) compares like with like with the
+	// current StatefulSets and can skip the SSA dry-run on unchanged objects.
+	for _, sts := range expectedSts {
+		sts.Spec.Template.CreationTimestamp = metav1.Time{}
+	}
 	read.SetExpectedObjects(expectedSts)
 
 	return read, res, nil
@@ -324,7 +331,6 @@ func (r *statefulsetReconciler) Diff(ctx context.Context, o *elasticsearchcrd.El
 	var v any
 
 	currentStatefulsets := read.GetCurrentObjects()
-	expectedStatefulsets := read.GetExpectedObjects()
 
 	data["phase"] = StatefulsetPhaseNormal
 	v, err = helper.Get(data, "esHandler")
@@ -332,15 +338,16 @@ func (r *statefulsetReconciler) Diff(ctx context.Context, o *elasticsearchcrd.El
 		esHandler = v.(elasticsearchhandler.ElasticsearchHandler)
 	}
 
-	// Classify expected objects using SSA dry-run. Unchanged objects are
-	// silently skipped (no perpetual apply loop). The library's
-	// multiphase.ClassifyObjects does not normalize the pod-template
-	// creationTimestamp the API server injects into SSA dry-run responses, so
-	// classify manually here with that field stripped.
-	creates, updates, deletes, diffStrs, err := classifyStatefulsets(ctx, r.Client(), expectedStatefulsets, currentStatefulsets, common.FieldManager)
+	// Classify expected objects with the embedded library action: it runs the SSA
+	// dry-run classification, pre-filtered by the drift checker and instrumented by
+	// the diff metrics configured in newStatefulsetReconciler.
+	diff, res, err = r.MultiPhaseStepReconcilerActionWithDiff.Diff(ctx, o, read, data, logger)
 	if err != nil {
 		return diff, res, err
 	}
+	creates := diff.GetObjectsToCreate()
+	updates := diff.GetObjectsToUpdate()
+	deletes := diff.GetObjectsToDelete()
 
 	// Add some code to avoid reconcile multiple statefullset on same time
 	// It avoid to have multiple pod that exit the cluster on same time
@@ -461,10 +468,29 @@ func (r *statefulsetReconciler) Diff(ctx context.Context, o *elasticsearchcrd.El
 
 	logger.Debugf("Phase after diff: %s", data["phase"])
 
+	// Rebuild the diff so that only the StatefulSets allowed by the upgrade gating
+	// are applied.
 	diff = multiphase.NewMultiPhaseDiff[*appv1.StatefulSet]()
-	multiphase.PopulateDiff(diff, creates, updates, deletes, diffStrs)
+	multiphase.PopulateDiff(diff, creates, updates, deletes, statefulsetDiffStrings(creates, updates, deletes))
 
 	return diff, res, nil
+}
+
+// statefulsetDiffStrings formats the human-readable diff entries for the
+// classified StatefulSets.
+func statefulsetDiffStrings(creates, updates, deletes []*appv1.StatefulSet) []string {
+	diffStrs := make([]string, 0, len(creates)+len(updates)+len(deletes))
+	for _, sts := range creates {
+		diffStrs = append(diffStrs, fmt.Sprintf("Create object '%s'", sts.GetName()))
+	}
+	for _, sts := range updates {
+		diffStrs = append(diffStrs, fmt.Sprintf("Update object '%s'", sts.GetName()))
+	}
+	for _, sts := range deletes {
+		diffStrs = append(diffStrs, fmt.Sprintf("Need delete object '%s'", sts.GetName()))
+	}
+
+	return diffStrs
 }
 
 // checkUpgradePredicates evaluates the rolling restart safety predicates for
@@ -673,62 +699,4 @@ func (r *statefulsetReconciler) OnSuccess(ctx context.Context, o *elasticsearchc
 	}
 
 	return res, nil
-}
-
-// classifyStatefulsets classifies expected StatefulSets into create/update/
-// delete lists using an SSA dry-run, mirroring multiphase.ClassifyObjects but
-// additionally stripping the pod-template metadata.creationTimestamp that the
-// API server injects into dry-run responses (it is absent on live objects).
-func classifyStatefulsets(ctx context.Context, c client.Client, expectedObjects, currentObjects []*appv1.StatefulSet, fieldManager string) (creates, updates, deletes []*appv1.StatefulSet, diffStrs []string, err error) {
-	currentByName := make(map[string]*appv1.StatefulSet, len(currentObjects))
-	for _, current := range currentObjects {
-		currentByName[current.GetName()] = current
-	}
-
-	for _, expected := range expectedObjects {
-		current, exists := currentByName[expected.GetName()]
-		if !exists {
-			creates = append(creates, expected)
-			diffStrs = append(diffStrs, fmt.Sprintf("Create object '%s'", expected.GetName()))
-			continue
-		}
-		delete(currentByName, expected.GetName())
-
-		changed, dErr := statefulsetDiff(ctx, c, expected, current, fieldManager)
-		if dErr != nil {
-			return nil, nil, nil, nil, dErr
-		}
-		if changed {
-			updates = append(updates, expected)
-			diffStrs = append(diffStrs, fmt.Sprintf("Update object '%s'", expected.GetName()))
-		}
-	}
-
-	for _, current := range currentByName {
-		deletes = append(deletes, current)
-		diffStrs = append(diffStrs, fmt.Sprintf("Need delete object '%s'", current.GetName()))
-	}
-
-	return creates, updates, deletes, diffStrs, nil
-}
-
-// statefulsetDiff returns true when the expected StatefulSet differs from the
-// current one according to an SSA dry-run, ignoring API-server generated
-// fields (including the nested pod-template creationTimestamp).
-func statefulsetDiff(ctx context.Context, c client.Client, expected, current *appv1.StatefulSet, fieldManager string) (bool, error) {
-	predicted, err := ssa.DryRunApply(ctx, c, expected, fieldManager)
-	if err != nil {
-		return false, err
-	}
-
-	cu, err := runtime.DefaultUnstructuredConverter.ToUnstructured(current)
-	if err != nil {
-		return false, err
-	}
-	ssa.Normalize(&unstructured.Unstructured{Object: cu})
-	ssa.Normalize(predicted)
-	unstructured.RemoveNestedField(cu, "spec", "template", "metadata", "creationTimestamp")
-	unstructured.RemoveNestedField(predicted.Object, "spec", "template", "metadata", "creationTimestamp")
-
-	return !reflect.DeepEqual(cu, predicted.Object), nil
 }

@@ -152,12 +152,18 @@ func doCreateKibanaStep() test.TestStep[*kibanacrd.Kibana] {
 				// ("" -> Rotate -> Converge -> ""), while the observed generation
 				// is written on the first cycle. Wait for both so the saga has
 				// fully converged before asserting on the status.
+				// Status-only updates of the primary CR are filtered by its watch
+				// predicate, so the operator's own status writes no longer
+				// re-trigger a reconcile. In envtest there is no kubelet and no
+				// StatefulSet controller, so no child status event drives the saga
+				// either: each saga phase only advances on the 30s requeue of the
+				// not-ready path. Budget one requeue per remaining phase.
 				if kb.GetStatus().GetObservedGeneration() > 0 && kb.Status.TlsWorkflowStatus.CurrentPhase == "" {
 					return nil
 				}
 
 				return errors.New("Not yet created")
-			}, time.Second*30, time.Second*1)
+			}, time.Second*120, time.Second*1)
 			if err != nil || isTimeout {
 				t.Fatalf("All Kibana step provisionning not finished: %s", err.Error())
 			}
@@ -802,7 +808,10 @@ func waitKibanaObservedGeneration(t *testing.T, c client.Client, key types.Names
 
 // waitKibanaSagaConverged polls until the TLS workflow saga has completed
 // (CurrentPhase == ""), with a timeout. The TLS saga needs 3-4 reconcile
-// cycles to complete ("" → Rotate → Converge → "").
+// cycles to complete ("" → Rotate → Converge → ""). Since the primary CR
+// watch is filtered by the generation-changed predicate and envtest has no
+// child status events to drive it, each phase advances on the reconciler's
+// 30s not-ready requeue, so the timeout budgets one requeue per phase.
 func waitKibanaSagaConverged(t *testing.T, c client.Client, key types.NamespacedName) {
 	kb := &kibanacrd.Kibana{}
 	isTimeout, err := test.RunWithTimeout(func() error {
@@ -813,7 +822,7 @@ func waitKibanaSagaConverged(t *testing.T, c client.Client, key types.Namespaced
 			return nil
 		}
 		return errors.New("saga not yet converged")
-	}, 30*time.Second, 1*time.Second)
+	}, 120*time.Second, 1*time.Second)
 	if err != nil {
 		t.Fatalf("Kibana saga not converged: %s", err.Error())
 	}
