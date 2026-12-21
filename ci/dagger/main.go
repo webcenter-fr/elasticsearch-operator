@@ -26,12 +26,12 @@ import (
 )
 
 const (
-	kubeVersion                 = "1.36.0"
-	sdkVersion                  = "v1.39.2"
-	controllerGenVersion        = "v0.18.0"
-	kustomizeVersion            = "v5.4.3"
+	kubeVersion                 = "1.37.0"
+	sdkVersion                  = "v1.42.3"
+	controllerGenVersion        = "v0.23.0"
+	kustomizeVersion            = "v5.6.0"
 	cleanCrdVersion             = "v0.1.9"
-	opmVersion                  = "v1.48.0"
+	opmVersion                  = "v1.74.0"
 	registry                    = "quay.io"
 	repository                  = "webcenter/elasticsearch-operator"
 	gitUsername          string = "github"
