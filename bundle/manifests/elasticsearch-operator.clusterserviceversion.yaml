@@ -3162,9 +3162,6 @@ spec:
         displayName: Version
         path: version
       version: v1
-    - kind: PrometheusRule
-      name: prometheusrules.monitoring.coreos.com
-      version: v1
     - description: RoleMapping is the Schema for the rolemappings API
       displayName: Role Mapping
       kind: RoleMapping
