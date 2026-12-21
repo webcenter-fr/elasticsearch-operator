@@ -1,5 +1,12 @@
 resources:
 - monitor.yaml
-- prometheusrule.yaml
+# NOTE: prometheusrule.yaml is intentionally NOT included here.
+# The PrometheusRule CRD (monitoring.coreos.com) is not installed on all
+# clusters (including the OLM test cluster), and including it in the
+# kustomize build chain causes `operator-sdk generate bundle` to embed it
+# in the OLM bundle, which makes OLM installation fail with
+# "Unable to find GVK in discovery: monitoring.coreos.com v1 PrometheusRule".
+# To deploy the alerting rules on a cluster that has prometheus-operator:
+#   kubectl apply -f config/prometheus/prometheusrule.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
